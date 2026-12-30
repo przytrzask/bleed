@@ -36,6 +36,7 @@ pub enum SideReq {
     SdpAcceptAnswer(str)
     BroadcastDoc
     SampleEyedrop(f64, f64)
+    ExplodeLayers
     ExportGpu { id: geom.NodeId, fmt: str, scale: f64, name: str, to_clip: bool }
     RasterizeNode(geom.NodeId)
     LoadFont { family: str, weight: u16, italic: bool, preview: bool }
@@ -4943,6 +4944,7 @@ pub fn handle_key(mut a: App, mut ts: ToolSession, is_up: bool, payload: str, mu
         if code == "Digit0" || key == ")" || key == "0" { return up_dispatch_shortcut(mut a, mut ts, .ZoomTo(100u32), mut cmds, mut reqs) }
         if code == "Digit1" || key == "!" || key == "1" { return up_dispatch_shortcut(mut a, mut ts, .ZoomFit, mut cmds, mut reqs) }
         if code == "Digit2" || key == "@" || key == "2" { return up_dispatch_shortcut(mut a, mut ts, .ZoomSelection, mut cmds, mut reqs) }
+        if code == "Digit3" || key == "#" || key == "3" { return up_dispatch_shortcut(mut a, mut ts, .ExplodeLayers, mut cmds, mut reqs) }
         match kl {
             "a" if !dev_ro => return up_dispatch_shortcut(mut a, mut ts, .WrapAutoLayout, mut cmds, mut reqs),
             "r" => return up_dispatch_shortcut(mut a, mut ts, .ToggleRulers, mut cmds, mut reqs),
@@ -5939,6 +5941,13 @@ priv fn up_handle_msg_inner(
             up_fit_selection(mut a, true)
             a.menu = .None
             reqs.push(.RequestFrame(false))
+            true
+        }
+        .ExplodeLayers => {
+            if !(a.screen is .Editor) { return false }
+            a.menu = .None
+            if a.editing_text.is_some() { reqs.push(.CloseTextEdit) }
+            reqs.push(.ExplodeLayers)
             true
         }
         .StopFollowing => { a.following_peer = 0u64; true }

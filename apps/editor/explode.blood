@@ -1,0 +1,448 @@
+/// Explode layers: splits a frame into paint-ordered planes that the host pulls apart in 3D.
+/// Every plane is rendered by the normal export path from the real root, with everything but the
+/// plane hidden, so clips, corner radii and opacity stay exact. The document is put back right after.
+/// Nothing here is saved or undoable.
+namespace editor
+
+/// Most planes a view can hold. Deeper layers stay together, then siblings are grouped.
+pub const EX_MAX_PLANES: u64 = 48u64
+priv const EX_MAX_DEPTH: u32 = 12u32
+/// Longest side of the frame in texture pixels, and the pixels all planes may take together.
+priv const EX_MAX_SIDE: f64 = 2048.0
+priv const EX_MAX_PIXELS: f64 = 40.0e6
+/// Overlaps thinner than this do not push a plane up a level.
+priv const EX_TOUCH: f64 = 0.5
+
+pub const EX_NO_PARENT: u32 = 0xffff_ffffu32
+
+pub struct ExPlane {
+    /// The layer a click selects.
+    pub id: geom.NodeId
+    /// Siblings drawn together, back to front. One entry unless a mask, clip or batch joins them.
+    pub ids: Vec<geom.NodeId>
+    /// Only the container's own paint, without its children.
+    pub shell: bool
+    /// Index of the plane this one sits on, or `EX_NO_PARENT`.
+    pub on: u32
+    pub tier: u32 = 0u32
+    /// World rectangle of the picture, and of the layer's box.
+    pub img: geom.Rect
+    pub bounds: geom.Rect
+}
+
+/// A node as it was before `ex_isolate`.
+pub struct ExSaved {
+    pub ix: u64
+    pub node: doc.Node
+}
+
+/// The frame to pull apart: the selection's top-level frame, else the one nearest the view's center.
+pub fn ex_root(a: App) -> geom.NodeId {
+    for i in 0u64..a.selection.len() {
+        let top = ex_top_level(a, a.selection[i])
+        if a.d.idx_of(top) is .Some(ti) && ex_is_board(a.d, ti) { return top }
+    }
+    let .Some(pi) = a.d.idx_of(a.page_id) else { return geom.NodeId.none() }
+    let best = geom.NodeId.none()
+    let best_d = 1.0e300
+    for k in 0u64..a.d.nodes[pi].children.len() {
+        let .Some(ci) = a.d.idx_of(a.d.nodes[pi].children[k]) else { continue }
+        if !ex_is_board(a.d, ci) { continue }
+        let b = a.d.nodes[ci].world_bounds
+        let dx = geom.max_f64(0.0, geom.max_f64(b.x - a.cam.x, a.cam.x - b.right()))
+        let dy = geom.max_f64(0.0, geom.max_f64(b.y - a.cam.y, a.cam.y - b.bottom()))
+        let dist = dx * dx + dy * dy
+        if dist < best_d { best_d = dist; best = a.d.nodes[ci].id }
+    }
+    best
+}
+
+priv fn ex_top_level(a: App, id: geom.NodeId) -> geom.NodeId {
+    let cur = id
+    for _i in 0u32..64u32 {
+        let .Some(ni) = a.d.idx_of(cur) else { return geom.NodeId.none() }
+        let p = a.d.nodes[ni].parent
+        if p == a.page_id { return cur }
+        // Boards inside a section are the frames people think of.
+        if a.d.idx_of(p) is .Some(pi) && a.d.nodes[pi].kind is .Section && ex_is_board(a.d, ni) { return cur }
+        cur = p
+    }
+    geom.NodeId.none()
+}
+
+priv fn ex_is_board(d: doc.Doc, ni: u64) -> bool {
+    let n = d.nodes[ni]
+    !n.deleted && n.visible && (n.kind.is_frame_like() || n.kind is .Group)
+        && !n.lazy_children && !n.children.is_empty() && n.world_bounds.w > 0.0 && n.world_bounds.h > 0.0
+}
+
+/// True when a container's children can leave it without changing how either looks.
+priv fn ex_can_split(d: doc.Doc, ni: u64) -> bool {
+    let n = d.nodes[ni]
+    if !(n.kind.is_frame_like() || n.kind is .Group) || n.lazy_children || n.children.is_empty() { return false }
+    if !(n.mask is .None) || n.blend_if.is_active() { return false }
+    if !(n.blend is .Normal) && !(n.blend is .PassThrough) { return false }
+    if n.pixel is .Some(px) && px.mask_enabled && px.mask_surface_id != 0u64 { return false }
+    for i in 0u64..n.adjustments.len() {
+        if n.adjustments[i].visible { return false }
+    }
+    for i in 0u64..n.effects.len() {
+        if !n.effects[i].visible { continue }
+        // A shadow or glow around the box moves with it. Around bare children it needs all of them.
+        if n.kind is .Group || !ex_has_fill(n) { return false }
+        match n.effects[i].kind {
+            .DropShadow | .InnerShadow | .BackgroundBlur => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn ex_has_fill(n: doc.Node) -> bool {
+    for i in 0u64..n.fills.len() {
+        if n.fills[i].visible && n.fills[i].opacity > 0.0f32 { return true }
+    }
+    false
+}
+
+priv fn ex_has_own_paint(n: doc.Node) -> bool {
+    if n.kind is .Group { return false }
+    if ex_has_fill(n) { return true }
+    for i in 0u64..n.strokes.len() {
+        if n.strokes[i].paint.visible && n.strokes[i].weight > 0.0 { return true }
+    }
+    false
+}
+
+/// A parent's visible children, back to front, in groups that only draw correctly together: a mask
+/// with everything it masks, and a layer with those clipped to it. Follows `scene.enc_children`.
+priv fn ex_units(d: doc.Doc, parent: u64) -> Vec<Vec<geom.NodeId>> {
+    let out: Vec<Vec<geom.NodeId>> = []
+    let len = d.nodes[parent].children.len()
+    let fot = d.nodes[parent].layout.first_on_top
+    let masked = false
+    let base_hidden = false
+    let has_base = false
+    for s in 0u64..len {
+        let cid = d.nodes[parent].children[if fot { len - 1u64 - s } else { s }]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        let n = d.nodes[ci]
+        if n.deleted || n.kind is .Slice || n.kind is .Page { continue }
+        let clipped = n.clipped_to_below && has_base
+        if !clipped { has_base = true; base_hidden = !n.visible }
+        if !n.visible || base_hidden || n.opacity <= 0.0005f32 { continue }
+        if !(n.mask is .None) {
+            masked = true
+            has_base = false
+            out.push([cid])
+        } else if (clipped || masked) && !out.is_empty() {
+            let last = out.len() - 1u64
+            out[last].push(cid)
+        } else {
+            out.push([cid])
+        }
+    }
+    out
+}
+
+/// Clips `r` to `clip`, or returns an empty rectangle when nothing is left.
+priv fn ex_clip(r: geom.Rect, clip: Option<geom.Rect>) -> geom.Rect {
+    let .Some(c) = clip else { return r }
+    let l = geom.max_f64(r.x, c.x)
+    let t = geom.max_f64(r.y, c.y)
+    let rr = geom.min_f64(r.right(), c.right())
+    let b = geom.min_f64(r.bottom(), c.bottom())
+    if rr - l <= 0.01 || b - t <= 0.01 { return geom.Rect.empty() }
+    geom.Rect.new(l, t, rr - l, b - t)
+}
+
+priv fn ex_push(
+    d: doc.Doc, move ids: Vec<geom.NodeId>, shell: bool, on: u32, clip: Option<geom.Rect>, mut out: Vec<ExPlane>,
+) -> bool {
+    let img = geom.Rect.empty()
+    let bounds = geom.Rect.empty()
+    for i in 0u64..ids.len() {
+        let .Some(ni) = d.idx_of(ids[i]) else { continue }
+        let pb = scene.node_paint_bounds(d, ni, shell).union(fx3d_node_world_bounds(d, d.nodes[ni]))
+        if pb.is_valid() { img = if img.is_valid() { img.union(pb) } else { pb } }
+        let wb = d.nodes[ni].world_bounds
+        if wb.is_valid() { bounds = if bounds.is_valid() { bounds.union(wb) } else { wb } }
+    }
+    img = ex_clip(img, clip)
+    if !img.is_valid() || img.w <= 0.0 || img.h <= 0.0 { return false }
+    let cb = ex_clip(bounds, clip)
+    let id = ids[0u64]
+    out.push(ExPlane { id, ids, shell, on, img, bounds: if cb.is_valid() { cb } else { img } })
+    true
+}
+
+/// Containers to take apart, chosen level by level while the planes still fit. One crowded container
+/// stays whole without stopping its neighbours.
+priv fn ex_splits(d: doc.Doc, ri: u64) -> Set<geom.NodeId> {
+    let split = Set.new<geom.NodeId>()
+    let total = ex_units(d, ri).len() + 1u64
+    let level: Vec<u64> = [ri]
+    for _depth in 0u32..EX_MAX_DEPTH {
+        let next: Vec<u64> = []
+        for i in 0u64..level.len() {
+            let units = ex_units(d, level[i])
+            for u in 0u64..units.len() {
+                if units[u].len() != 1u64 { continue }
+                let .Some(ci) = d.idx_of(units[u][0u64]) else { continue }
+                if !ex_can_split(d, ci) { continue }
+                let kids = ex_units(d, ci).len()
+                if kids == 0u64 { continue }
+                let after = total + kids - (if ex_has_own_paint(d.nodes[ci]) { 0u64 } else { 1u64 })
+                if after > EX_MAX_PLANES { continue }
+                total = after
+                split.insert(d.nodes[ci].id)
+                next.push(ci)
+            }
+        }
+        if next.is_empty() { break }
+        level = move next
+    }
+    split
+}
+
+priv fn ex_walk(d: doc.Doc, ni: u64, on: u32, split: Set<geom.NodeId>, clip: Option<geom.Rect>, mut out: Vec<ExPlane>) {
+    let units = ex_units(d, ni)
+    for u in 0u64..units.len() {
+        if units[u].len() == 1u64 && split.contains(units[u][0u64]) && d.idx_of(units[u][0u64]) is .Some(ci) {
+            let base = on
+            if ex_has_own_paint(d.nodes[ci]) && ex_push(d, [d.nodes[ci].id], true, on, clip, mut out) {
+                base = (out.len() - 1u64).to_u32()
+            }
+            let cc = clip
+            if d.nodes[ci].clip_content && !(d.nodes[ci].kind is .Group) {
+                let c = ex_clip(d.nodes[ci].world_bounds, clip)
+                if !c.is_valid() { continue }
+                cc = .Some(c)
+            }
+            ex_walk(d, ci, base, split, cc, mut out)
+        } else {
+            let _ = ex_push(d, units[u].clone(), false, on, clip, mut out)
+        }
+    }
+}
+
+/// Splits `root` into at most `EX_MAX_PLANES` planes in paint order. The first is the frame itself.
+pub fn ex_plan(d: doc.Doc, root: geom.NodeId) -> Vec<ExPlane> {
+    let .Some(ri) = d.idx_of(root) else { return [] }
+    let rn = d.nodes[ri]
+    let clip: Option<geom.Rect> = if rn.clip_content && !(rn.kind is .Group) { .Some(rn.world_bounds) } else { .None }
+    let out: Vec<ExPlane> = []
+    let base = EX_NO_PARENT
+    if ex_has_own_paint(rn) && ex_push(d, [root], true, EX_NO_PARENT, .None, mut out) { base = 0u32 }
+    ex_walk(d, ri, base, ex_splits(d, ri), clip, mut out)
+    if out.len() > EX_MAX_PLANES { out = ex_batch(move out) }
+    ex_tiers(mut out)
+    out
+}
+
+/// Joins neighbouring siblings of a flat frame until the planes fit.
+priv fn ex_batch(move planes: Vec<ExPlane>) -> Vec<ExPlane> {
+    let out: Vec<ExPlane> = []
+    let start: u64 = if !planes.is_empty() && planes[0u64].shell { 1u64 } else { 0u64 }
+    let n = planes.len() - start
+    let room = EX_MAX_PLANES - start
+    let size = (n + room - 1u64) / room
+    for i in 0u64..planes.len() {
+        if i < start || (i - start) % size == 0u64 {
+            out.push(planes[i].clone())
+            continue
+        }
+        let last = out.len() - 1u64
+        for k in 0u64..planes[i].ids.len() { out[last].ids.push(planes[i].ids[k]) }
+        out[last].img = out[last].img.union(planes[i].img)
+        out[last].bounds = out[last].bounds.union(planes[i].bounds)
+    }
+    out
+}
+
+/// A plane rises above the one it sits on and above every earlier plane it covers.
+priv fn ex_tiers(mut planes: Vec<ExPlane>) {
+    for i in 0u64..planes.len() {
+        let t: u32 = 0u32
+        if planes[i].on != EX_NO_PARENT && planes[i].on.to_u64() < i { t = planes[planes[i].on.to_u64()].tier + 1u32 }
+        let a = planes[i].bounds
+        for j in 0u64..i {
+            if planes[j].tier < t { continue }
+            let b = planes[j].bounds
+            let w = geom.min_f64(a.right(), b.right()) - geom.max_f64(a.x, b.x)
+            let h = geom.min_f64(a.bottom(), b.bottom()) - geom.max_f64(a.y, b.y)
+            if w > EX_TOUCH && h > EX_TOUCH { t = planes[j].tier + 1u32 }
+        }
+        planes[i].tier = t
+    }
+}
+
+/// Texture pixels per world unit, sharp at `want` unless the frame or the stack is too large.
+pub fn ex_scale(root: geom.Rect, planes: [ExPlane], want: f64) -> f64 {
+    let side = geom.max_f64(1.0, geom.max_f64(root.w, root.h))
+    let sc = geom.min_f64(want, EX_MAX_SIDE / side)
+    let area = 0.0
+    for i in 0u64..planes.len() { area += planes[i].img.area() }
+    let px = area * sc * sc
+    if px > EX_MAX_PIXELS { sc = sc * std.f64.sqrt(EX_MAX_PIXELS / px) }
+    geom.clamp_f64(sc, 0.05, 8.0)
+}
+
+/// Hides everything under `root` except plane `p`. Undo it with `ex_restore`.
+pub fn ex_isolate(mut d: doc.Doc, root: geom.NodeId, p: ExPlane) -> Vec<ExSaved> {
+    let saved: Vec<ExSaved> = []
+    if p.ids.is_empty() { return saved }
+    let .Some(first) = d.idx_of(p.ids[0u64]) else { return saved }
+    let cur = d.nodes[first].parent
+    let keep: Vec<geom.NodeId> = p.ids.clone()
+    if p.shell {
+        saved.push(ExSaved { ix: first, node: d.nodes[first].clone() })
+        d.nodes[first].children.clear()
+        if p.id == root { return saved }
+    } else {
+        for i in 0u64..p.ids.len() {
+            // There is nothing below to blend with once a layer stands alone.
+            if d.idx_of(p.ids[i]) is .Some(ni) && !(d.nodes[ni].blend is .Normal) && !(d.nodes[ni].blend is .PassThrough) {
+                saved.push(ExSaved { ix: ni, node: d.nodes[ni].clone() })
+                if i == 0u64 || !d.nodes[ni].clipped_to_below { d.nodes[ni].blend = .Normal }
+            }
+        }
+    }
+    for _g in 0u32..64u32 {
+        let .Some(ai) = d.idx_of(cur) else { break }
+        saved.push(ExSaved { ix: ai, node: d.nodes[ai].clone() })
+        // Kept layers are in paint order. Children are stored the other way when the first is on top.
+        if d.nodes[ai].layout.first_on_top { keep = ex_reversed(keep) }
+        d.nodes[ai].children = keep
+        d.nodes[ai].fills.clear()
+        d.nodes[ai].strokes.clear()
+        d.nodes[ai].effects.clear()
+        d.nodes[ai].blend = .Normal
+        if cur == root { break }
+        keep = [cur]
+        cur = d.nodes[ai].parent
+    }
+    saved
+}
+
+priv fn ex_reversed(v: Vec<geom.NodeId>) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() { out.push(v[v.len() - 1u64 - i]) }
+    out
+}
+
+pub fn ex_restore(mut d: doc.Doc, move saved: Vec<ExSaved>) {
+    let i = saved.len()
+    while i > 0u64 {
+        i -= 1u64
+        d.nodes[saved[i].ix] = saved[i].node.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn ex_t_add(mut d: doc.Doc, parent: geom.NodeId, kind: doc.NodeKind, name: str, x: f64, y: f64, w: f64, h: f64) -> geom.NodeId {
+    let n = doc.Node.new(geom.NodeId.none(), kind, name)
+    n.x = x; n.y = y; n.w = w; n.h = h
+    if !(kind is .Group) { n.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xe12631u32))) }
+    let id = d.add_node(parent, move n)
+    d.recompute_all_transforms()
+    id
+}
+
+priv fn ex_t_names(d: doc.Doc, planes: [ExPlane]) -> str {
+    let s = ""
+    for i in 0u64..planes.len() {
+        if i > 0u64 { s = "$s " }
+        for k in 0u64..planes[i].ids.len() {
+            if d.idx_of(planes[i].ids[k]) is .Some(ni) { s = "$s${d.nodes[ni].name}" }
+        }
+        s = "$s${planes[i].tier}"
+    }
+    s
+}
+
+test "explode: planes follow paint order and rise only where they overlap" {
+    let d = doc.Doc.new("t_ex", "Explode", 1u64)
+    let page = d.pages[0u64]
+    let f = ex_t_add(mut d, page, .Frame, "F", 0.0, 0.0, 400.0, 400.0)
+    let _a = ex_t_add(mut d, f, .Rect, "A", 10.0, 10.0, 100.0, 100.0)
+    let _b = ex_t_add(mut d, f, .Rect, "B", 50.0, 50.0, 100.0, 100.0)
+    let c = ex_t_add(mut d, f, .Rect, "C", 300.0, 300.0, 50.0, 50.0)
+    let card = ex_t_add(mut d, f, .Frame, "K", 200.0, 0.0, 100.0, 100.0)
+    let _t = ex_t_add(mut d, card, .Rect, "T", 10.0, 10.0, 20.0, 20.0)
+    let out = ex_t_add(mut d, card, .Rect, "X", 500.0, 10.0, 20.0, 20.0)
+    // X is clipped away by its card.
+    assert ex_t_names(d, ex_plan(d, f).view_of()) == "F0 A1 B2 C1 K1 T2"
+    if d.idx_of(c) is .Some(ci) { d.nodes[ci].visible = false }
+    if d.idx_of(card) is .Some(ki) { d.nodes[ki].blend = .Multiply }
+    assert ex_t_names(d, ex_plan(d, f).view_of()) == "F0 A1 B2 K1"
+    assert d.contains(out)
+}
+
+test "explode: masks and clipped layers stay together" {
+    let d = doc.Doc.new("t_ex", "Explode", 1u64)
+    let page = d.pages[0u64]
+    let f = ex_t_add(mut d, page, .Frame, "F", 0.0, 0.0, 400.0, 400.0)
+    let _a = ex_t_add(mut d, f, .Rect, "A", 0.0, 0.0, 50.0, 50.0)
+    let b = ex_t_add(mut d, f, .Rect, "B", 10.0, 10.0, 50.0, 50.0)
+    let m = ex_t_add(mut d, f, .Rect, "M", 100.0, 100.0, 50.0, 50.0)
+    let _c = ex_t_add(mut d, f, .Rect, "C", 100.0, 100.0, 50.0, 50.0)
+    if d.idx_of(b) is .Some(bi) { d.nodes[bi].clipped_to_below = true }
+    if d.idx_of(m) is .Some(mi) { d.nodes[mi].mask = .Alpha }
+    assert ex_t_names(d, ex_plan(d, f).view_of()) == "F0 AB1 MC1"
+}
+
+test "explode: a crowded frame stays within the limit and keeps every layer" {
+    let d = doc.Doc.new("t_ex", "Explode", 1u64)
+    let page = d.pages[0u64]
+    let f = ex_t_add(mut d, page, .Frame, "F", 0.0, 0.0, 4000.0, 400.0)
+    for i in 0u64..200u64 {
+        let n = doc.Node.new(geom.NodeId.none(), .Rect, "R")
+        n.x = i.to_f64() * 20.0; n.w = 10.0; n.h = 10.0
+        let _ = d.add_node(f, move n)
+    }
+    d.recompute_all_transforms()
+    let p = ex_plan(d, f)
+    let total: u64 = 0u64
+    for i in 0u64..p.len() { total += p[i].ids.len() }
+    assert p.len() <= EX_MAX_PLANES && total == 201u64
+    assert ex_scale(geom.Rect.new(0.0, 0.0, 4000.0, 400.0), p.view_of(), 4.0) <= 0.512
+}
+
+test "explode: a crowded container stays whole and its neighbours still open" {
+    let d = doc.Doc.new("t_ex", "Explode", 1u64)
+    let page = d.pages[0u64]
+    let f = ex_t_add(mut d, page, .Frame, "F", 0.0, 0.0, 400.0, 400.0)
+    let w = ex_t_add(mut d, f, .Group, "W", 0.0, 0.0, 100.0, 100.0)
+    for i in 0u64..60u64 { let _ = ex_t_add(mut d, w, .Rect, "b", i.to_f64(), 0.0, 1.0, 50.0) }
+    let k = ex_t_add(mut d, f, .Frame, "K", 200.0, 200.0, 100.0, 100.0)
+    let _t = ex_t_add(mut d, k, .Rect, "T", 10.0, 10.0, 20.0, 20.0)
+    assert ex_t_names(d, ex_plan(d, f).view_of()) == "F0 W1 K1 T2"
+}
+
+test "explode: isolating a plane leaves the document as it was" {
+    let d = doc.Doc.new("t_ex", "Explode", 1u64)
+    let page = d.pages[0u64]
+    let f = ex_t_add(mut d, page, .Frame, "F", 0.0, 0.0, 400.0, 400.0)
+    let g = ex_t_add(mut d, f, .Frame, "G", 0.0, 0.0, 200.0, 200.0)
+    let a = ex_t_add(mut d, g, .Rect, "A", 0.0, 0.0, 50.0, 50.0)
+    let b = ex_t_add(mut d, g, .Rect, "B", 10.0, 10.0, 50.0, 50.0)
+    if d.idx_of(b) is .Some(bi) { d.nodes[bi].blend = .Multiply }
+    let before = doc.encode_doc(d)
+    let planes = ex_plan(d, f)
+    assert planes.len() == 4u64
+    for i in 0u64..planes.len() {
+        let saved = ex_isolate(mut d, f, planes[i])
+        let gi = d.idx_of(g) ?? 0u64
+        if i == 3u64 {
+            assert d.nodes[gi].children.len() == 1u64 && d.nodes[gi].children[0u64] == b && d.nodes[gi].fills.is_empty()
+            assert d.nodes[d.idx_of(b) ?? 0u64].blend is .Normal
+        }
+        ex_restore(mut d, move saved)
+        assert doc.encode_doc(d) == before
+    }
+    assert d.contains(a)
+}

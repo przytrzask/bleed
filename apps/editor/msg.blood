@@ -502,6 +502,7 @@ pub enum Msg {
     ZoomTo(u32) // percent, e.g. 100, 200, 50
     ZoomFit
     ZoomSelection
+    ExplodeLayers // pull the frame's layers apart in 3D to pick one
     StopFollowing
     FollowPeer(u64)
 

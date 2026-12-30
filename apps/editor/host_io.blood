@@ -73,6 +73,7 @@ priv const HI_EXP_AGENT_WAIT_IMG: u32 = 8u32
 priv const HI_EXP_PSD_COMP: u32 = 9u32
 priv const HI_EXP_PSD_LAYER: u32 = 10u32
 priv const HI_EXP_PDF_RASTER: u32 = 11u32
+priv const HI_EXP_EXPLODE: u32 = 12u32
 priv const HI_PSD_MAX_LAYERS: u64 = 32u64
 priv const HI_PSD_MAX_LAYER_BYTES: u64 = 67_108_864u64
 priv const HI_PSD_MAX_GPU_DIM: u32 = 4096u32
@@ -7042,6 +7043,93 @@ priv fn hi_submit_gpu_export_ex(
     true
 }
 
+/// Renders `root`'s planes and hands them to the 3D view (`bd-explode.js`). While its images are
+/// still decoding the host is asked to call back, so this holds no state between attempts.
+priv fn hi_explode(mut rt: EditorRuntime, root: geom.NodeId, attempt: u32, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    if rt.is_desktop {
+        rt.app.push_toast("Explode layers works in the browser for now", .Neutral)
+        hi_sync_timer(mut rt, mut cmds)
+        return
+    }
+    if !rt.gpu_ready { return }
+    let .Some(ri) = rt.app.d.idx_of(root) else {
+        rt.app.push_toast("Add a frame to explode its layers", .Neutral)
+        hi_sync_timer(mut rt, mut cmds)
+        return
+    }
+    let pid = rt.app.d.page_of(root)
+    if rt.app.d.layout_rev != rt.app.last_layout_rev {
+        let pg_one: [geom.NodeId; 1] = [pid]
+        let _ = hi_remeasure_and_layout_pages(mut rt, pg_one, true, false, 0xffff_ffff_ffff_ffffu64)
+    }
+    let planes = ex_plan(rt.app.d, root)
+    if planes.len() < 2u64 {
+        rt.app.push_toast("This frame has no layers to pull apart", .Neutral)
+        hi_sync_timer(mut rt, mut cmds)
+        return
+    }
+    let fr = rt.app.d.nodes[ri].world_bounds
+    let cam = rt.app.cam
+    let fit = geom.min_f64(cam.stage_w / geom.max_f64(1.0, fr.w), cam.stage_h / geom.max_f64(1.0, fr.h))
+    let sc = ex_scale(fr, planes.view_of(), fit * geom.clamp_f64(cam.dpr, 1.0, 2.0))
+    if hi_prewarm_export_images(mut rt, root, sc, mut cmds) && attempt < 60u32 {
+        let wb = std.bytes.Bytes.with_capacity(96u64)
+        wb.push_str("{\"op\":\"explode.wait\"")
+        hi_push_kv_str(mut wb, true, "root", root.to_key())
+        hi_push_kv_u64(mut wb, true, "attempt", attempt.to_u64())
+        wb.push_byte('}')
+        cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move wb))
+        hi_emit_frame(mut cmds, false)
+        return
+    }
+    let at = cam.world_to_screen(fr.x, fr.y)
+    let b = std.bytes.Bytes.with_capacity(256u64 + planes.len() * 256u64)
+    b.push_str("{\"op\":\"explode.open\"")
+    hi_push_kv_str(mut b, true, "name", rt.app.d.nodes[ri].name)
+    hi_push_kv_f64(mut b, true, "x", at.x)
+    hi_push_kv_f64(mut b, true, "y", at.y)
+    hi_push_kv_f64(mut b, true, "w", fr.w)
+    hi_push_kv_f64(mut b, true, "h", fr.h)
+    hi_push_kv_f64(mut b, true, "zoom", cam.zoom)
+    if rt.app.page_idx() is .Some(pi) && rt.app.d.nodes[pi].page_bg_visible {
+        hi_push_kv_str(mut b, true, "bg", rt.app.d.nodes[pi].page_bg.to_css())
+    }
+    b.push_str(",\"planes\":[")
+    let rids: Vec<u32> = []
+    for i in 0u64..planes.len() {
+        let p = planes[i]
+        let rid = hi_next_req(mut rt)
+        rids.push(rid)
+        let ni = rt.app.d.idx_of(p.id) ?? ri
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"req\":")
+        b.push_u64(rid.to_u64())
+        hi_push_kv_str(mut b, true, "id", p.id.to_key())
+        hi_push_kv_str(mut b, true, "name", rt.app.d.nodes[ni].name)
+        hi_push_kv_u64(mut b, true, "more", p.ids.len() - 1u64)
+        hi_push_kv_bool(mut b, true, "comp", rt.app.d.nodes[ni].kind.is_component_like())
+        hi_push_kv_u64(mut b, true, "tier", p.tier.to_u64())
+        hi_push_kv_f64(mut b, true, "x", p.img.x - fr.x)
+        hi_push_kv_f64(mut b, true, "y", p.img.y - fr.y)
+        hi_push_kv_f64(mut b, true, "w", p.img.w)
+        hi_push_kv_f64(mut b, true, "h", p.img.h)
+        hi_push_kv_f64(mut b, true, "bx", p.bounds.x - fr.x)
+        hi_push_kv_f64(mut b, true, "by", p.bounds.y - fr.y)
+        hi_push_kv_f64(mut b, true, "bw", p.bounds.w)
+        hi_push_kv_f64(mut b, true, "bh", p.bounds.h)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
+    for i in 0u64..planes.len() {
+        let pe = PendingExport { req_id: rids[i], kind: HI_EXP_EXPLODE, doc_gen: rt.app.doc_gen }
+        let saved = ex_isolate(mut rt.app.d, root, planes[i])
+        let _ = hi_submit_gpu_export_ex(mut rt, pid, root, .Some(planes[i].img), "", sc, 0u32, 0u32, render.EXP_PNG, 100u8, false, "explode", move pe, mut cmds)
+        ex_restore(mut rt.app.d, move saved)
+    }
+    hi_emit_frame(mut cmds, false)
+}
+
 priv fn hi_rasterize_node(mut rt: EditorRuntime, id: geom.NodeId, mut cmds: web.Cmds<Msg>, agent_sid: str = "") -> u32 needs { BdHost } {
     let .Some(ni) = rt.app.d.idx_of(id) else { return 0u32 }
     let n = rt.app.d.nodes[ni]
@@ -8871,6 +8959,7 @@ pub fn flush_side_reqs(mut rt: EditorRuntime, mut reqs: Vec<SideReq>, mut cmds: 
                     BdHost.rhi_submit(rt.gpu.rhi.framed.view_of(), rt.gpu.rhi.ubo.view_of())
                 }
             }
+            .ExplodeLayers => hi_explode(mut rt, ex_root(rt.app), 0u32, mut cmds),
             .ExportGpu { id, fmt, scale, name, to_clip } => {
                 if !to_clip && ascii_lower(fmt.trim()) == "psd" {
                     let jid = hi_next_req(mut rt)
@@ -9867,6 +9956,17 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
             up_apply_eyedrop_color(mut rt.app, c)
             hi_emit_frame(mut cmds, false)
             dirty = true
+        }
+        "explode.build" => {
+            if geom.NodeId.parse(hi_j_str(root, "root")) is .Some(id) {
+                hi_explode(mut rt, id, hi_j_u64(root, "attempt", 1u64).to_u32(), mut cmds)
+            }
+            dirty = true
+        }
+        "explode.pick" => {
+            if geom.NodeId.parse(hi_j_str(root, "id")) is .Some(id) && rt.app.d.contains(id) {
+                dirty = handle_msg(mut rt.app, mut rt.ts, .SelectLayer(id), web.Event.empty(), mut cmds, mut reqs)
+            }
         }
         "export.done" => {
             let rid = hi_j_u64(root, "reqId", 0u64).to_u32()

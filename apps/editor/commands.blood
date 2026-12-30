@@ -578,6 +578,7 @@ priv fn cmd_view(mut l: Vec<CommandDef>) {
     add_deep(mut l, g, "Zoom to 200%", "fit", .ZoomTo(200u32), "double size")
     add_cmd(mut l, g, "Zoom to fit", "⇧1", "fit", .ZoomFit, "show everything all whole page")
     add_cmd(mut l, g, "Zoom to selection", "⇧2", "fit", .ZoomSelection, "focus layer")
+    add_cmd(mut l, g, "Explode layers", "⇧3", "cube-3d", .ExplodeLayers, "3d stack separate pull apart hidden behind select inspect depth")
     add_cmd(mut l, g, "Rulers", "⇧R", "ruler", .ToggleRulers, "show hide guides measure")
     add_cmd(mut l, g, "Pixel grid", "⌘'", "grid", .TogglePixelGrid, "show hide lines")
     add_cmd(mut l, g, "Layout grids", "⌃G", "layout-grid", .ToggleLayoutGrids, "show hide columns guides")
