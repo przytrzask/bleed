@@ -62,6 +62,7 @@ pub fn msg_agent_parity(m: Msg) -> AgentParity {
         .ZoomTo(_) => .Mapped("viewport.set"),
         .ZoomFit => .Mapped("viewport.zoom_to"),
         .ZoomSelection => .Mapped("viewport.zoom_to"),
+        .ExplodeLayers => .UiChromeOnly,
         .StopFollowing => .UiChromeOnly,
         .FollowPeer(_) => .UiChromeOnly,
         .SelectPage(_) => .Mapped("page.select"),
@@ -652,6 +653,7 @@ priv fn ap_all_msg_samples() -> Vec<Msg> {
         .ZoomTo(0u32),
         .ZoomFit,
         .ZoomSelection,
+        .ExplodeLayers,
         .StopFollowing,
         .FollowPeer(0u64),
         .SelectPage(nid),
@@ -1243,5 +1245,5 @@ test "every mapped Msg variant exists in agent.command_catalog()" {
     assert missing.is_empty()
     let (mapped, ui_only, human_only) = parity_summary()
     assert mapped >= 250u32
-    assert mapped + ui_only + human_only == 579u32
+    assert mapped + ui_only + human_only == 580u32
 }

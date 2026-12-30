@@ -6,6 +6,7 @@ import { createImgHost } from "./bd-img.js";
 import { createTextShim } from "./bd-text-shim.js";
 import { createNetShim } from "./bd-net-shim.js";
 import { createStorageShim } from "./bd-storage-shim.js";
+import { createExplode } from "./bd-explode.js";
 
 const HOST_FONTS_READY = 12, HOST_EXT = 21, HOST_EXT_BIN = 22, CMD_EXT = 28, CMD_EXT_BIN = 29;
 const te = new TextEncoder(), td = new TextDecoder("utf-8");
@@ -332,6 +333,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     onLocalAgentRpc: (token, body) => runAgentEnv({ __bd_kind: body?.jsonrpc ? "mcp" : "rpc", __bd_local_qa: false, __bd_token: String(token || ""), body }),
   });
 
+  const explode = createExplode({ doc, win, getStage: () => stageEl, send: sendExt, focusCanvas: () => focusCanvasPtr() });
+
   function startDrag(cursor, sx, sy) {
     dragCleanup?.();
     let lx = typeof sx === "number" ? sx : lastDownX, ly = typeof sy === "number" ? sy : lastDownY;
@@ -520,6 +523,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "drag.start": (m) => startDrag(m.cursor, m.x, m.y), "drag.stop": () => dragCleanup?.(),
     "eyedrop.open": () => typeof win.EyeDropper === "function" ? new win.EyeDropper().open().then((r) => sendExt({ op: "eyedrop.color", hex: r.sRGBHex })).catch(noop) : sendExt({ op: "eyedrop.fallback" }),
     "shader.validate": (m) => { const reqId = (m.reqId || 0) >>> 0; void Promise.resolve().then(() => (rhi?.validateShader ? rhi.validateShader(m.code) : { ok: true, skipped: true, msg: "" })).then((r) => sendExt({ op: "shader.validate", reqId, ok: !!r?.ok, msg: String(r?.msg || "") })).catch(() => sendExt({ op: "shader.validate", reqId, ok: true, msg: "" })); },
+    "explode.open": (m) => explode.open(m), "explode.wait": (m) => explode.wait(m),
     "export.expect": (m) => exportMeta.set(m.reqId, m),
     "qa.reply": (m) => { const r = pendingQa.get(m.reqId); if (r) { clearTimeout(r.t); pendingQa.delete(m.reqId); r.ok(m); } },
     "rpc.reply": (m) => { const ok = pendingRpc.get(m.reqId); if (ok) { pendingRpc.delete(m.reqId); ok(m.body); } },
@@ -558,6 +562,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       exportMeta.delete(reqId);
       if (meta.mode === "download") { storage.download(meta.name || "export.png", blob, mime); return sendExt({ op: "export.done", reqId }); }
       if (meta.mode === "clip") { try { await navigator.clipboard?.write?.([new ClipboardItem({ [mime]: blob })]); } catch {} return sendExt({ op: "export.done", reqId }); }
+      if (meta.mode === "explode") { void explode.plane(reqId, blob); return sendExt({ op: "export.done", reqId }); }
       if (meta.mode === "rgba") {
         try {
           const bmp = await createImageBitmap(blob, { premultiplyAlpha: "premultiply" });
@@ -862,7 +867,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (swTimer) win.clearTimeout(swTimer);
     dragCleanup?.(); ro?.disconnect(); cleanups.forEach((fn) => fn());
     mlP?.then((m) => m?.dispose?.()).catch(noop);
-    for (const s of [rhi, img, text, net, storage]) s?.destroy();
+    for (const s of [rhi, img, text, net, storage, explode]) s?.destroy();
     pairBc?.close();
     app?.close();
   } };

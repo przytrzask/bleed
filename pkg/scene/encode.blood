@@ -2064,6 +2064,13 @@ priv fn enc_chunk_bounds(d: doc.Doc, ni: u64, editing_text: geom.NodeId, depth: 
     bb.expand(pad)
 }
 
+/// World rectangle that holds everything node `ni` paints, or only its own box when `shell`.
+pub fn node_paint_bounds(d: doc.Doc, ni: u64, shell: bool) -> geom.Rect {
+    if !shell { return enc_chunk_bounds(d, ni, geom.NodeId.none(), 0u32) }
+    let n = d.nodes[ni]
+    enc_chunk_node_self_bounds(n, geom.NodeId.none()).expand(enc_chunk_node_pad(n))
+}
+
 @inline
 priv fn enc_mark_chunk_fill_end(is_chunk_root: bool, needs_layer: bool, self_visible: bool, self_has_bd: bool, mut st: EncState, mut fb: FrameBuf) {
     if is_chunk_root && !needs_layer && self_visible && !self_has_bd {

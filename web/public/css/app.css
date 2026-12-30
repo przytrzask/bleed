@@ -2318,6 +2318,30 @@
     .bd-wn-open::before { content: ""; position: absolute; inset: -6px 0 -6px -8px; }
     .bd-wn-chip > .bd-iconbtn::before { content: ""; position: absolute; inset: -10px -12px -10px 0; }
   }
+
+  /* ---- Explode layers: the frame's planes stacked in 3D over the stage. Built by bd-explode.js ---- */
+  .bd-explode { position: fixed; z-index: calc(var(--bd-z-stage) + 1); overflow: hidden; outline: none; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; font: var(--bd-text-body); letter-spacing: var(--bd-text-body-ls); }
+  .bd-explode[data-over="true"] { cursor: pointer; }
+  .bd-explode[data-drag="true"] { cursor: grabbing; }
+  .bd-explode[data-landing="true"] { pointer-events: none; }
+  .bd-explode-back { position: absolute; inset: 0; background: var(--bd-canvas); opacity: 0; }
+  .bd-explode-scene { position: absolute; inset: 0; pointer-events: none; }
+  .bd-explode-cam { position: absolute; top: 0; left: 0; width: 0; height: 0; transform-origin: 0 0; transform-style: preserve-3d; }
+  .bd-explode-cam > * { position: absolute; max-width: none; }
+  .bd-explode[data-landing="true"] .bd-explode-plane { transition: opacity 340ms ease-out 380ms; }
+  .bd-explode-shade { filter: brightness(0) blur(10px); opacity: 0; }
+  .bd-explode :is(.bd-explode-mark, .bd-explode-tag) { --mark: var(--bd-cv-select); }
+  .bd-explode :is(.bd-explode-mark, .bd-explode-tag)[data-comp="true"] { --mark: var(--bd-cv-component); }
+  .bd-explode-tag { position: absolute; top: 0; left: 0; max-width: 240px; height: 20px; padding: 0 6px; overflow: hidden; border-radius: var(--bd-r-sm); background: var(--mark); color: #ffffff; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+  .bd-explode-hud { position: absolute; bottom: var(--bd-belt-gap); left: 50%; display: flex; align-items: center; gap: 4px; height: var(--bd-belt-h); padding: 0 12px 0 16px; border-radius: var(--bd-r-lg); background: var(--bd-bg); box-shadow: var(--bd-shadow-2); color: var(--bd-text); white-space: nowrap; cursor: default; transform: translateX(-50%); transition: opacity 120ms ease-out; }
+  .bd-explode:not([data-ready="true"]) .bd-explode-hud,
+  .bd-explode[data-closing="true"] .bd-explode-hud { opacity: 0; pointer-events: none; }
+  .bd-explode-count { color: var(--bd-text-2); font-variant-numeric: tabular-nums; }
+  .bd-explode-spread { display: flex; align-items: center; gap: 8px; margin: 0 8px 0 12px; }
+  .bd-explode-spread > input { width: 120px; height: 16px; background: linear-gradient(var(--bd-bg-3) 0 0) center / 100% 2px no-repeat; }
+  .bd-explode-spread > input::-webkit-slider-thumb { appearance: none; width: 6px; height: 14px; border-radius: var(--bd-r-xs); background: var(--bd-fader); box-shadow: 0 0 0 2px var(--bd-bg); }
+  .bd-explode-spread > input::-moz-range-thumb { width: 6px; height: 14px; border: 0; border-radius: var(--bd-r-xs); background: var(--bd-fader); box-shadow: 0 0 0 2px var(--bd-bg); }
+  .bd-explode-hud > .bd-btn:hover { background: var(--bd-hover); }
 }
 
 /* ================================================================== photo */
