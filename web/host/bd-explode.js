@@ -1,7 +1,7 @@
 // bd-explode.js — Explode layers: stacks a frame's rendered planes in 3D so a buried one can be picked.
 // Blood splits the frame and renders the planes (`apps/editor/explode.blood`). This only shows them,
 // orbits them, and reports which one was clicked. It starts and ends flat, exactly over the canvas.
-const YAW = -28, PITCH = -18, SPREAD = 50, MAX_YAW = 72, MAX_PITCH = 62, PERSPECTIVE = 1650;
+const YAW = -28, PITCH = -18, SPREAD = 50, MAX_YAW = 72, MAX_PITCH = 62, PERSPECTIVE = 1650, MAX_REACH = 4;
 const MIN_ZOOM = 0.4, MAX_ZOOM = 5, CLICK_SLOP = 4, HIT_SIDE = 256, HIT_ALPHA = 28, LOAD_MS = 5000;
 const RAD = Math.PI / 180;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -149,14 +149,38 @@ export function createExplode({ doc, win, getStage, send, focusCanvas }) {
   // Tiers share a depth that suits the frame, however many there are.
   const gap = () => {
     const side = Math.sqrt(v.w * v.h) * v.fit, depth = Math.min(side * 0.95, v.tiers * side * 0.24);
-    return (depth / v.tiers) * (v.cur.spread / SPREAD) * v.cur.t;
+    return (depth / v.tiers) * reach(v.cur.spread) * v.cur.t;
   };
+  // The middle of the slider is the opening view. Past it the stack stretches far enough that a
+  // layer clears the ones right in front of it.
+  const reach = (n) => (n <= SPREAD ? n / SPREAD : 1 + ((n - SPREAD) / (100 - SPREAD)) * (MAX_REACH - 1));
+
+  /** How much to shrink a stretched or turned stack so all of it stays on the stage. */
+  function fitScale(yaw, pitch) {
+    const c = camera(0, 0, 1, yaw, pitch, 0, 0), hw = (v.w * v.fit) / 2, hh = (v.h * v.fit) / 2, hz = (v.tiers / 2) * v.step;
+    const fits = (k) => {
+      c.s = k;
+      let l = Infinity, r = -Infinity, t = Infinity, b = -Infinity;
+      for (const x of [-hw, hw]) for (const y of [-hh, hh]) for (const z of [-hz, hz]) {
+        const [px, py] = project(c, x, y, z);
+        l = Math.min(l, px); r = Math.max(r, px); t = Math.min(t, py); b = Math.max(b, py);
+      }
+      return { ok: r - l <= v.sw * 0.94 && b - t <= (v.sh - 72) * 0.96, x: (l + r) / 2, y: (t + b) / 2 };
+    };
+    let lo = 0.1, hi = 1, at = fits(1);
+    if (at.ok) return { k: 1, x: 0, y: 0 };
+    for (let i = 0; i < 12; i++) { const m = (lo + hi) / 2, f = fits(m); if (f.ok) { lo = m; at = f; } else hi = m; }
+    // Re-center only as far as the stack has outgrown its opening size, so nothing jumps.
+    const w = clamp((1 - lo) / 0.25, 0, 1);
+    return { k: lo, x: -at.x * w, y: -at.y * w };
+  }
   const depthOf = (p) => (p.tier - v.tiers / 2) * v.step;
 
   function draw() {
     const { cur, flat } = v, t = cur.t, u = v.fit;
     v.step = gap();
-    const s = mix(flat.s / u, cur.zoom, t), x = mix(flat.x, v.sw / 2 + cur.px, t), y = mix(flat.y, (v.sh - 56) / 2 + cur.py, t);
+    const f = fitScale(cur.yaw * t, cur.pitch * t);
+    const s = mix(flat.s / u, cur.zoom * f.k, t), x = mix(flat.x, v.sw / 2 + cur.px + f.x * cur.zoom, t), y = mix(flat.y, (v.sh - 56) / 2 + cur.py + f.y * cur.zoom, t);
     v.c = camera(x, y, s, cur.yaw * t, cur.pitch * t, v.sw / 2, v.sh / 2);
     v.cam.style.transform = `translate3d(${x}px,${y}px,0) rotateX(${cur.pitch * t}deg) rotateY(${cur.yaw * t}deg) scale3d(${s},${s},${s})`;
     v.back.style.opacity = String(clamp(t * 5, 0, 1));
@@ -166,7 +190,7 @@ export function createExplode({ doc, win, getStage, send, focusCanvas }) {
       p.img.style.transform = `translateZ(${z}px)`;
       if (p.shade) {
         p.shade.style.transform = `translate3d(${v.step * 0.12}px,${v.step * 0.16}px,${z - v.step * 0.5}px)`;
-        p.shade.style.opacity = String(0.3 * clamp(t * cur.spread / SPREAD, 0, 1));
+        p.shade.style.opacity = String(0.3 * clamp(t * reach(cur.spread), 0, 1));
       }
     }
     drawHover();
